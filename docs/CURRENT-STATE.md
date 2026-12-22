@@ -327,4 +327,4 @@ The record omits request lines, credentials, capture pixels and transcriptions.
 
 The [native tool turn](CORE-CONTRACT.md#guarded-native-tool-turn) interface
 supports one guarded OpenAI Responses call with sequential function use.
-It is opt-in and separate from text generation and streaming.
+It can stream provisional final text while retaining a function call until terminal validation.
