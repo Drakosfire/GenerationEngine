@@ -154,3 +154,82 @@ async def test_http_failure():
     with pytest.raises(GenerationEngineError) as caught:
         await run([CALL], [], http_status=429)
     assert caught.value.observation.provider_request_id == "req_1"
+
+
+async def test_closed_answer_schema():
+    from generationengine.tool_turn import AnswerFormat
+
+    fmt = AnswerFormat(name="answer", parameters=READ.parameters)
+    turn = TURN.model_copy(update=dict(tools=(), answer_format=fmt, service_tier="fast"))
+    events = []
+    answer = dict(ANSWER, content=[dict(type="output_text", text=CALL["arguments"])])
+    assert (await run([answer], events, turn=turn)).output == CALL["arguments"]
+    assert events[0]["text"]["format"]["schema"] == READ.parameters
+    assert events[0]["tools"] == []
+    for bad in [CALL, ANSWER]:
+        with pytest.raises(GenerationEngineError):
+            await run([bad], [], turn=turn)
+
+
+@pytest.mark.parametrize("case", ["ok", "cancelled", "tool", "bad_delta", "truncated"])
+async def test_stream_is_provisional_and_only_without_tools(case):
+    async def approve(_):
+        return True
+
+    def send(request):
+        assert json.loads(request.content)["stream"]
+        item = dict(ANSWER, id="m", phase="final_answer")
+        response = dict(id="r", model="test-model", output=[item], status="completed")
+        events = [
+            dict(type="response.output_item.added", item=item, output_index=0),
+            dict(type="response.output_text.delta", item_id="m", output_index=0, delta="Here"),
+            dict(type="response.completed", response=response),
+        ]
+        if case == "cancelled":
+            events.insert(0, dict(type="response.cancelled"))
+        elif case == "tool":
+            events.insert(0, dict(type="response.output_item.added", output_index=0, item=CALL))
+        elif case == "bad_delta":
+            events[1]["delta"] = 12
+        elif case == "truncated":
+            events = [dict(type="response.created", response=dict(response, status="in_progress"))]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", "x-request-id": "stream"},
+            text="".join("data: " + json.dumps(e) + "\n\n" for e in events),
+        )
+
+    deltas = []
+
+    async def stream(turn):
+        return await generate_tool_turn(
+            turn,
+            gate=TextDispatchGate(approve, approve),
+            api_key="test",
+            transport=httpx.MockTransport(send),
+            on_delta=deltas.append,
+        )
+
+    with pytest.raises(GenerationEngineError):
+        await stream(TURN)
+    direct = TURN.model_copy(update={"tools": ()})
+    if case in ("cancelled", "tool", "truncated"):
+        with pytest.raises(GenerationEngineError) as caught:
+            await stream(direct)
+        if case == "truncated":
+            obs = caught.value.observation
+            assert obs.failure_code.name == "STREAM_INCOMPLETE"
+            assert obs.provider_response_id == "r"
+        assert not deltas
+        return
+    result = await stream(direct)
+    assert result.output == "Here."
+    assert deltas == ([] if case == "bad_delta" else ["Here"])
+    assert result.observation.provider_request_id == "stream"
+
+
+async def test_commentary_then_final():
+    items = [dict(ANSWER, phase="commentary"), dict(ANSWER, phase="final_answer")]
+    assert (await run(items, [])).output == "Here."
+    with pytest.raises(GenerationEngineError):
+        await run(items + [items[-1]], [])
