@@ -227,6 +227,7 @@ class _StreamChoice:
                 self.arguments += event.delta
             elif (
                 event.type != "response.function_call_arguments.done"
+                or event.name != self.call[3]
                 or event.arguments != self.arguments
             ):
                 raise ValueError()

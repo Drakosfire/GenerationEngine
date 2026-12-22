@@ -249,7 +249,19 @@ async def test_unset_provider_limit_only_for_direct_answer():
 
 @pytest.mark.parametrize(
     "case",
-    ["ok", "swap", "alter", "missing_done", "mixed", "partial", "denied", "duplicate", "reused"],
+    [
+        "ok",
+        "swap",
+        "alter",
+        "missing_done",
+        "wrong_name",
+        "missing_name",
+        "mixed",
+        "partial",
+        "denied",
+        "duplicate",
+        "reused",
+    ],
 )
 async def test_stream_call_requires_consistent_terminal(case):
     async def approve(_):
@@ -267,6 +279,7 @@ async def test_stream_call_requires_consistent_terminal(case):
         ),
         dict(
             type="response.function_call_arguments.done",
+            name="lookup",
             item_id="fc",
             output_index=0,
             arguments=call["arguments"],
@@ -276,6 +289,10 @@ async def test_stream_call_requires_consistent_terminal(case):
     terminal = dict(id="r", model="test-model", output=[call], status="completed")
     if case == "swap":
         terminal["output"] = [dict(call, call_id="other")]
+    if case == "wrong_name":
+        parts[2]["name"] = "other"
+    if case == "missing_name":
+        del parts[2]["name"]
     if case == "missing_done":
         parts.pop(2)
     if case == "alter":
