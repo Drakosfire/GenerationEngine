@@ -802,8 +802,9 @@ Cancellation propagates. Injected transports belong to this call and close
 with the guarded HTTP client. The guarded text interface still forbids tools.
 
 An empty tool menu permits only a direct reply. Optional AnswerFormat
-validates the terminal JSON against a closed schema. Only a tool-free
-request may opt into provisional final-answer text via on_delta. Guarded
+validates the terminal JSON against a closed schema. A request with or without tools may preview provisional final-answer text via on_delta.
+Function calls never reach that callback. A streamed call requires matching item,
+argument and completed response evidence before ordinary schema validation. Guarded
 streaming terminal and identity rules above apply.
 
 Direct answers may explicitly set max_output_tokens to None to omit the provider parameter. A tool offer requires a positive limit.

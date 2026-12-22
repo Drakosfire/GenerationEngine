@@ -172,7 +172,8 @@ async def test_closed_answer_schema():
 
 
 @pytest.mark.parametrize("case", ["ok", "cancelled", "tool", "bad_delta", "truncated"])
-async def test_stream_is_provisional_and_only_without_tools(case):
+@pytest.mark.parametrize("offered", [False, True])
+async def test_stream_is_provisional(case, offered):
     async def approve(_):
         return True
 
@@ -210,9 +211,7 @@ async def test_stream_is_provisional_and_only_without_tools(case):
             on_delta=deltas.append,
         )
 
-    with pytest.raises(GenerationEngineError):
-        await stream(TURN)
-    direct = TURN.model_copy(update={"tools": ()})
+    direct = TURN if offered else TURN.model_copy(update={"tools": ()})
     if case in ("cancelled", "tool", "truncated"):
         with pytest.raises(GenerationEngineError) as caught:
             await stream(direct)
@@ -246,3 +245,126 @@ async def test_unset_provider_limit_only_for_direct_answer():
     assert "max_output_tokens" not in events[0]
     with pytest.raises(ValueError):
         ToolTurn(**dict(args, max_output_tokens=0))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "swap",
+        "alter",
+        "missing_done",
+        "reasoning",
+        "text",
+        "before",
+        "split",
+        "incomplete",
+        "index",
+        "wrong_name",
+        "missing_name",
+        "mixed",
+        "partial",
+        "denied",
+        "duplicate",
+        "reused",
+    ],
+)
+async def test_stream_call_requires_consistent_terminal(case):
+    async def approve(_):
+        return True
+
+    call = dict(CALL, id="fc")
+    start = dict(call, status="in_progress", arguments="")
+    parts = [
+        dict(type="response.output_item.added", item=start, output_index=0),
+        dict(
+            type="response.function_call_arguments.delta",
+            item_id="fc",
+            output_index=0,
+            delta=call["arguments"],
+        ),
+        dict(
+            type="response.function_call_arguments.done",
+            name="lookup",
+            item_id="fc",
+            output_index=0,
+            arguments=call["arguments"],
+        ),
+        dict(type="response.output_item.done", item=call, output_index=0),
+    ]
+    terminal = dict(id="r", model="test-model", output=[call], status="completed")
+    if case == "swap":
+        terminal["output"] = [dict(call, call_id="other")]
+    reasoning = dict(type="reasoning", id="fc" if case == "reasoning" else "reason", summary=[])
+    step = dict(type="response.output_item.added", item=reasoning, output_index=0)
+    if case == "reasoning":
+        parts.insert(1, step)
+    if case in ("text", "before"):
+        parts.insert(
+            int(case == "text"),
+            dict(type="response.output_text.delta", item_id="fc", output_index=0, delta="no"),
+        )
+    if case == "incomplete":
+        start["status"] = "incomplete"
+    if case == "index":
+        parts[2]["output_index"] = False
+    if case == "split":
+        for part in parts:
+            part["output_index"] = 1
+        parts[1]["delta"] = call["arguments"][3:]
+        parts.insert(1, dict(parts[1], delta=call["arguments"][:3]))
+        parts.insert(0, step)
+        terminal["output"].insert(0, reasoning)
+    if case == "wrong_name":
+        parts[2]["name"] = "other"
+    if case == "missing_name":
+        del parts[2]["name"]
+    if case == "missing_done":
+        parts.pop(2)
+    if case == "alter":
+        parts[1]["delta"] = "{}"
+    if case == "mixed":
+        parts.insert(0, dict(type="response.output_item.added", item=ANSWER, output_index=0))
+    if case == "duplicate":
+        parts.insert(1, parts[0])
+    if case != "partial":
+        parts.append(dict(type="response.completed", response=terminal))
+
+    def send(request):
+        assert json.loads(request.content)["stream"]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join("data: " + json.dumps(e) + "\n\n" for e in parts),
+        )
+
+    deltas = []
+    turn = TURN
+    if case == "denied":
+        turn = TURN.model_copy(update={"tools": ()})
+    if case == "reused":
+        turn = TURN.model_copy(
+            update={
+                "history": (
+                    ToolExchange(
+                        call=ToolCall(name="lookup", arguments=call["arguments"], call_id="call_1"),
+                        output="ok",
+                    ),
+                )
+            }
+        )
+    result = generate_tool_turn(
+        turn,
+        gate=TextDispatchGate(approve, approve),
+        api_key="test",
+        transport=httpx.MockTransport(send),
+        on_delta=deltas.append,
+    )
+    if case in ("ok", "split"):
+        assert (await result).output == ToolCall(
+            name="lookup", call_id="call_1", arguments=call["arguments"]
+        )
+    else:
+        with pytest.raises(GenerationEngineError):
+            await result
+    assert not deltas

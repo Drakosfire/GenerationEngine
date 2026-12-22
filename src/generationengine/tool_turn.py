@@ -174,27 +174,114 @@ def _decode(response, turn):
     return ToolCall(call_id=item.call_id, name=item.name, arguments=item.arguments)
 
 
-async def _stream_terminal(events, on_delta, retain):
+class _StreamChoice:
+    """Bind provisional SSE items to one text or function terminal."""
+
+    def __init__(self, tools):
+        self.tools = {t.name for t in tools}
+        self.message = False
+        self.reasoning = set()
+        self.call = None
+        self.arguments = ""
+        self.closed_arguments = False
+        self.done = False
+
+    def observe(self, event):
+        if hasattr(event, "output_index") and (
+            type(event.output_index) is not int or event.output_index < 0
+        ):
+            raise ValueError()
+        if event.type.startswith(("response.output_text.", "response.content_part.")):
+            if self.call:
+                raise ValueError()
+            self.message = True
+        if event.type in ("response.output_item.added", "response.output_item.done"):
+            part = event.item
+            if part.type == "reasoning":
+                if self.call and (part.id == self.call[0] or event.output_index == self.call[1]):
+                    raise ValueError()
+                self.reasoning.add((part.id, event.output_index))
+                return
+            if part.type == "message" and not self.call:
+                self.message = True
+                return
+            if part.type != "function_call" or self.message or self.done:
+                raise ValueError()
+            identity = (part.id, event.output_index, part.call_id, part.name)
+            if event.type == "response.output_item.added":
+                if (
+                    self.call
+                    or not _metadata(part.id)
+                    or part.name not in self.tools
+                    or part.status != "in_progress"
+                    or any(
+                        key == part.id or index == event.output_index
+                        for key, index in self.reasoning
+                    )
+                ):
+                    raise ValueError()
+                self.call = identity
+                self.arguments = part.arguments
+            elif (
+                self.call != identity
+                or not self.closed_arguments
+                or part.status != "completed"
+                or self.arguments != part.arguments
+            ):
+                raise ValueError()
+            else:
+                self.done = True
+        elif "function_call" in event.type:
+            if (
+                not self.call
+                or self.closed_arguments
+                or self.call[:2] != (event.item_id, event.output_index)
+            ):
+                raise ValueError()
+            if event.type == "response.function_call_arguments.delta":
+                self.arguments += event.delta
+            elif (
+                event.type != "response.function_call_arguments.done"
+                or event.name != self.call[3]
+                or event.arguments != self.arguments
+            ):
+                raise ValueError()
+            else:
+                self.closed_arguments = True
+        elif event.type == "response.completed":
+            calls = [
+                (p.id, i, p.call_id, p.name, p.arguments)
+                for i, p in enumerate(event.response.output)
+                if p.type == "function_call"
+            ]
+            if self.call:
+                if any(
+                    p.type == "reasoning" and p.id == self.call[0] for p in event.response.output
+                ):
+                    raise ValueError()
+                if not self.done or calls != [(*self.call, self.arguments)]:
+                    raise ValueError()
+            elif calls:
+                raise ValueError()
+
+
+async def _stream_terminal(events, on_delta, retain, tools):
+    choice = _StreamChoice(tools)
     # Deltas are provisional. Only the complete response is authoritative.
     item = None
     async for event in events:
         if getattr(event, "response", None) is not None:
             retain(event.response)
-        if (
-            event.type in ("response.cancelled", "response.canceled")
-            or "function_call" in event.type
-        ):
+        if event.type in ("response.cancelled", "response.canceled"):
             raise ProviderError.from_code(
                 FailureCode.PROVIDER_ERROR, "Native response did not complete successfully."
             )
-        if event.type in (
-            "response.output_item.added",
-            "response.output_item.done",
-        ) and event.item.type not in ("reasoning", "message"):
+        try:
+            choice.observe(event)
+        except (TypeError, ValueError, AttributeError):
             raise ProviderError.from_code(
-                FailureCode.MALFORMED_PROVIDER_RESPONSE,
-                "Native response did not complete successfully.",
-            )
+                FailureCode.MALFORMED_PROVIDER_RESPONSE, "Invalid native response stream."
+            ) from None
         if event.type in ("response.failed", "response.incomplete", "response.completed"):
             if event.response.status != event.type.split(".")[1]:
                 raise ProviderError.from_code(
@@ -324,10 +411,6 @@ async def generate_tool_turn(
         )
         if turn.max_output_tokens is not None:
             options["max_output_tokens"] = turn.max_output_tokens
-        if on_delta is not None and turn.tools:
-            raise ProviderError.from_code(
-                FailureCode.INVALID_REQUEST, "Cannot preview a tool turn."
-            )
         if turn.service_tier:
             options["service_tier"] = turn.service_tier
         if turn.answer_format:
@@ -354,7 +437,7 @@ async def generate_tool_turn(
                 else:
                     stream_id = _metadata(raw.response.headers.get("x-request-id"))
                     async with raw as events:
-                        response = await _stream_terminal(events, on_delta, retain)
+                        response = await _stream_terminal(events, on_delta, retain, turn.tools)
             except Exception as exc:
                 cause = exc
                 seen = set()
