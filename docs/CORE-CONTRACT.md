@@ -805,3 +805,5 @@ An empty tool menu permits only a direct reply. Optional AnswerFormat
 validates the terminal JSON against a closed schema. Only a tool-free
 request may opt into provisional final-answer text via on_delta. Guarded
 streaming terminal and identity rules above apply.
+
+Direct answers may explicitly set max_output_tokens to None to omit the provider parameter. A tool offer requires a positive limit.

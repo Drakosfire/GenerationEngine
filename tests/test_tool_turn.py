@@ -233,3 +233,16 @@ async def test_commentary_then_final():
     assert (await run(items, [])).output == "Here."
     with pytest.raises(GenerationEngineError):
         await run(items + [items[-1]], [])
+
+
+async def test_unset_provider_limit_only_for_direct_answer():
+    events = []
+    args = TURN.model_dump()
+    args["max_output_tokens"] = None
+    with pytest.raises(ValueError):
+        ToolTurn(**args)
+    args["tools"] = ()
+    assert (await run([ANSWER], events, turn=ToolTurn(**args))).output == "Here."
+    assert "max_output_tokens" not in events[0]
+    with pytest.raises(ValueError):
+        ToolTurn(**dict(args, max_output_tokens=0))

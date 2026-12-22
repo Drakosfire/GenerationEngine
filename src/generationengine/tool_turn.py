@@ -94,11 +94,13 @@ class ToolTurn(_Strict):
     answer_format: AnswerFormat | None = None
     service_tier: Literal["fast", "auto", "default", "priority"] | None = None
     history: tuple[ToolExchange, ...] = ()
-    max_output_tokens: int = Field(gt=0)
+    max_output_tokens: int | None = Field(gt=0)
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high"] = "low"
 
     @model_validator(mode="after")
     def distinct(self):
+        if self.max_output_tokens is None and self.tools:
+            raise ValueError("Tool offers require a positive output budget")
         if len({t.name for t in self.tools}) != len(self.tools) or len(
             {h.call.call_id for h in self.history}
         ) != len(self.history):
@@ -314,13 +316,14 @@ async def generate_tool_turn(
             model=turn.model,
             input=messages,
             instructions=turn.instructions,
-            max_output_tokens=turn.max_output_tokens,
             reasoning=dict(effort=turn.reasoning_effort),
             tools=[dict(type="function", strict=True, **t.model_dump()) for t in turn.tools],
             stream=on_delta is not None,
             parallel_tool_calls=False,
             store=False,
         )
+        if turn.max_output_tokens is not None:
+            options["max_output_tokens"] = turn.max_output_tokens
         if on_delta is not None and turn.tools:
             raise ProviderError.from_code(
                 FailureCode.INVALID_REQUEST, "Cannot preview a tool turn."
