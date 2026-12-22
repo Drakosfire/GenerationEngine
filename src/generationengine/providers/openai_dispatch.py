@@ -41,6 +41,9 @@ class GuardedOpenAITransport(httpx.AsyncBaseTransport):
         if await self.gate.record(TextDispatchEvent(prepared, outcome, status)) is not True:
             raise _gate_error()
 
+    def _accept_tools(self, payload: dict) -> bool:
+        return payload.get("tools") == []
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         body = await request.aread()
         # No redirects, alternate endpoint, compressed/streamed replacement body,
@@ -53,7 +56,7 @@ class GuardedOpenAITransport(httpx.AsyncBaseTransport):
                 or str(request.url) != _ENDPOINT
                 or request.headers.get("content-encoding")
                 or type(payload.get("stream")) is not bool
-                or payload.get("tools") != []
+                or not self._accept_tools(payload)
                 or not isinstance(model, str)
                 or not model
             ):

@@ -324,3 +324,7 @@ The worker writes one JSON usage record to stderr per HTTP response status.
 It reports the status, elapsed milliseconds up to response headers, and body
 bytes read. Requests rejected before reading the body report zero bytes.
 The record omits request lines, credentials, capture pixels and transcriptions.
+
+The [native tool turn](CORE-CONTRACT.md#guarded-native-tool-turn) interface
+supports one guarded OpenAI Responses call with sequential function use.
+It is opt-in and separate from text generation and streaming.
