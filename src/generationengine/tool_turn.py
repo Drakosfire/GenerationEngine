@@ -1,0 +1,269 @@
+"""One guarded native inference. Callers own authorization and continuation."""
+
+from __future__ import annotations
+
+import json
+import os
+from time import monotonic
+from typing import Literal
+
+import httpx
+from jsonschema import Draft202012Validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+
+from .failures import FailureCode, InferenceFailure, Retryability
+from .observation import InferenceObservation, ObservationState
+from .providers.errors import ProviderError
+from .providers.openai_compatible import (
+    AsyncOpenAI,
+    map_openai_compatible_exception,
+    require_openai_sdk,
+)
+from .providers.openai_dispatch import GuardedOpenAITransport
+from .providers.openai_text import (
+    _final_response_text,
+    _ids_from_response,
+    _response_refused,
+    _usage_from_response,
+)
+from .text_dispatch import TextDispatchGate
+from .types import GenerationEngineError
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class ToolDefinition(_Strict):
+    name: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    description: str = Field(min_length=1)
+    parameters: dict[str, JsonValue]
+
+    @model_validator(mode="after")
+    def validate_schema(self):
+        if (
+            self.parameters.get("type") != "object"
+            or self.parameters.get("additionalProperties") is not False
+        ):
+            raise ValueError("Expected a closed object schema")
+
+        def check(value):
+            if isinstance(value, dict):
+                if any(k in value for k in ("$ref", "$dynamicRef", "$recursiveRef")):
+                    raise ValueError("Only inline tool schemas are supported")
+                for child in value.values():
+                    check(child)
+            if isinstance(value, list):
+                for child in value:
+                    check(child)
+
+        check(self.parameters)
+        if not isinstance(self.parameters.get("properties"), dict):
+            raise ValueError("Expected properties")
+        try:
+            Draft202012Validator.check_schema(self.parameters)
+        except Exception as exc:
+            raise ValueError("Invalid parameter schema") from exc
+        return self
+
+
+class ToolCall(_Strict):
+    call_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    arguments: str = Field(min_length=1)
+
+
+class Message(_Strict):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1)
+
+
+class ToolExchange(_Strict):
+    call: ToolCall
+    output: str
+
+
+class ToolTurn(_Strict):
+    model: str = Field(min_length=1)
+    instructions: str = Field(min_length=1)
+    messages: tuple[Message, ...] = Field(min_length=1)
+    tools: tuple[ToolDefinition, ...] = Field(min_length=1)
+    history: tuple[ToolExchange, ...] = ()
+    max_output_tokens: int = Field(gt=0)
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high"] = "low"
+
+    @model_validator(mode="after")
+    def distinct(self):
+        if len({t.name for t in self.tools}) != len(self.tools) or len(
+            {h.call.call_id for h in self.history}
+        ) != len(self.history):
+            raise ValueError("Duplicate tool or call")
+        return self
+
+
+class ToolTurnResult(_Strict):
+    output: ToolCall | str
+    observation: InferenceObservation
+
+
+class _Wire(GuardedOpenAITransport):
+    def __init__(self, gate, transport, expected):
+        super().__init__(gate, transport)
+        self.expected = expected
+
+    def _accept_tools(self, payload):
+        return (
+            payload == self.expected
+            and payload["stream"] is False
+            and payload["parallel_tool_calls"] is False
+        )
+
+
+def _unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("Duplicate key")
+    return dict(pairs)
+
+
+def _metadata(value):
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _decode(response, turn):
+    if _response_refused(response):
+        raise ProviderError.from_code(FailureCode.PROVIDER_REFUSED, "Provider refused the request.")
+    if response.error is not None or response.status == "failed":
+        raise ProviderError.from_code(FailureCode.PROVIDER_ERROR)
+    if response.status != "completed":
+        raise ProviderError.from_code(FailureCode.PROVIDER_INCOMPLETE)
+    if not _metadata(response.id) or not _metadata(response.model):
+        raise ValueError()
+    outputs = [x for x in response.output if x.type != "reasoning"]
+    if len(outputs) != 1 or outputs[0].status != "completed":
+        raise ValueError()
+    item = outputs[0]
+    if item.type == "message":
+        if (
+            item.role != "assistant"
+            or not item.content
+            or any(p.type != "output_text" for p in item.content)
+        ):
+            raise ValueError()
+        text = _final_response_text(response)
+        if not text.strip():
+            raise ValueError()
+        return text
+    if (
+        item.type != "function_call"
+        or not item.call_id.strip()
+        or any(h.call.call_id == item.call_id for h in turn.history)
+    ):
+        raise ValueError()
+    spec = next(t for t in turn.tools if t.name == item.name)
+    args = json.loads(item.arguments, object_pairs_hook=_unique)
+    json.dumps(args, allow_nan=False)
+    Draft202012Validator(spec.parameters).validate(args)
+    return ToolCall(call_id=item.call_id, name=item.name, arguments=item.arguments)
+
+
+async def generate_tool_turn(
+    turn: ToolTurn,
+    *,
+    gate: TextDispatchGate,
+    api_key: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> ToolTurnResult:
+    """One non-streaming Responses dispatch, with no retries or tool execution."""
+    start = monotonic()
+    response = None
+    attempts = 0
+    provider_error = None
+
+    def observation(error=None):
+        request_id, response_id = _ids_from_response(response)
+        metrics = _usage_from_response(response)
+        code = error.code if error else None
+        state = {
+            None: ObservationState.COMPLETED,
+            FailureCode.PROVIDER_REFUSED: ObservationState.REFUSED,
+            FailureCode.PROVIDER_INCOMPLETE: ObservationState.INCOMPLETE,
+        }.get(code, ObservationState.FAILED)
+        return InferenceObservation(
+            provider="openai",
+            requested_model=turn.model,
+            resolved_model=turn.model,
+            response_model=_metadata(getattr(response, "model", None))
+            or _metadata(getattr(provider_error, "response_model", None)),
+            provider_request_id=_metadata(request_id)
+            or _metadata(getattr(provider_error, "provider_request_id", None)),
+            provider_response_id=_metadata(response_id)
+            or _metadata(getattr(provider_error, "provider_response_id", None)),
+            provider_attempt_count=attempts,
+            retry_count=0,
+            latency_ms=int((monotonic() - start) * 1000),
+            state=state,
+            failure_code=code,
+            **{k: v if type(v) is int and v >= 0 else None for k, v in metrics.items()},
+        )
+
+    try:
+        require_openai_sdk(extra_name="openai", client_cls=AsyncOpenAI)
+        key = api_key or os.getenv("OPENAI_API_KEY")
+        if not key:
+            raise ProviderError.from_code(
+                FailureCode.CONFIGURATION_UNAVAILABLE, "OpenAI API key required."
+            )
+        if not isinstance(gate, TextDispatchGate):
+            raise ProviderError.from_code(FailureCode.INVALID_REQUEST, "Explicit gate required.")
+        turn = ToolTurn.model_validate(turn.model_dump())
+        messages = [m.model_dump() for m in turn.messages]
+        for h in turn.history:
+            messages.extend(
+                [
+                    dict(type="function_call", **h.call.model_dump()),
+                    dict(type="function_call_output", call_id=h.call.call_id, output=h.output),
+                ]
+            )
+        options = dict(
+            model=turn.model,
+            input=messages,
+            instructions=turn.instructions,
+            max_output_tokens=turn.max_output_tokens,
+            reasoning=dict(effort=turn.reasoning_effort),
+            tools=[dict(type="function", strict=True, **t.model_dump()) for t in turn.tools],
+            stream=False,
+            parallel_tool_calls=False,
+            store=False,
+        )
+        wire = _Wire(gate, transport or httpx.AsyncHTTPTransport(retries=0), options)
+        async with httpx.AsyncClient(
+            transport=wire, follow_redirects=False, trust_env=False
+        ) as http:
+            client = AsyncOpenAI(
+                api_key=key, max_retries=0, base_url="https://api.openai.com/v1", http_client=http
+            )
+            attempts = 1
+            try:
+                response = await client.responses.create(**options)
+            except Exception as exc:
+                cause = exc
+                seen = set()
+                while cause is not None and id(cause) not in seen:
+                    if isinstance(cause, ProviderError):
+                        raise cause
+                    seen.add(id(cause))
+                    cause = cause.__cause__
+                raise map_openai_compatible_exception(exc) from exc
+        return ToolTurnResult(output=_decode(response, turn), observation=observation())
+    except ProviderError as exc:
+        provider_error = exc
+        failure = exc.failure
+    except Exception:
+        failure = InferenceFailure.from_code(
+            FailureCode.MALFORMED_PROVIDER_RESPONSE
+            if response is not None
+            else FailureCode.INVALID_REQUEST,
+            "Invalid native tool turn.",
+        )
+    failure = failure.model_copy(update={"retryability": Retryability.NO})
+    raise GenerationEngineError(failure, observation(failure))

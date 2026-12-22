@@ -782,3 +782,21 @@ Structured attempt callbacks carry individual `cost_usd`/`pricing_source`;
 operation observations aggregate those attempts plus transport failures. Do not
 sum callback prices again with the final aggregate. Cached input and reasoning
 output are subsets of their respective token totals, not extra billable totals.
+
+## Guarded native tool turn
+
+`generationengine.tool_turn.generate_tool_turn` accepts a `ToolTurn` and
+mandatory `TextDispatchGate`. One non-streaming OpenAI Responses attempt
+returns a `ToolTurnResult` containing text or one `ToolCall` plus an
+inference observation. A tool call expresses model intent only. The caller
+authorizes operations, executes them, retains evidence, limits the loop and
+can supply paired prior calls and results as `ToolExchange` history.
+The model sees the original call ID and exact argument string.
+No automatic retries, tool execution, storage or subsequent inference.
+
+Offer distinct named functions with closed inline object schemas. Inspect
+the exact wire body at authorization. Supply only trusted schema definitions
+and prevalidated history. Reject ambiguous output, refusals, malformed or
+unoffered calls and reused call IDs. Errors use GenerationEngineError.
+Cancellation propagates. Injected transports belong to this call and close
+with the guarded HTTP client. The guarded text interface still forbids tools.
