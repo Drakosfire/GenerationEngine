@@ -254,6 +254,12 @@ async def test_unset_provider_limit_only_for_direct_answer():
         "swap",
         "alter",
         "missing_done",
+        "reasoning",
+        "text",
+        "before",
+        "split",
+        "incomplete",
+        "index",
         "wrong_name",
         "missing_name",
         "mixed",
@@ -289,6 +295,26 @@ async def test_stream_call_requires_consistent_terminal(case):
     terminal = dict(id="r", model="test-model", output=[call], status="completed")
     if case == "swap":
         terminal["output"] = [dict(call, call_id="other")]
+    reasoning = dict(type="reasoning", id="fc" if case == "reasoning" else "reason", summary=[])
+    step = dict(type="response.output_item.added", item=reasoning, output_index=0)
+    if case == "reasoning":
+        parts.insert(1, step)
+    if case in ("text", "before"):
+        parts.insert(
+            int(case == "text"),
+            dict(type="response.output_text.delta", item_id="fc", output_index=0, delta="no"),
+        )
+    if case == "incomplete":
+        start["status"] = "incomplete"
+    if case == "index":
+        parts[2]["output_index"] = False
+    if case == "split":
+        for part in parts:
+            part["output_index"] = 1
+        parts[1]["delta"] = call["arguments"][3:]
+        parts.insert(1, dict(parts[1], delta=call["arguments"][:3]))
+        parts.insert(0, step)
+        terminal["output"].insert(0, reasoning)
     if case == "wrong_name":
         parts[2]["name"] = "other"
     if case == "missing_name":
@@ -334,7 +360,7 @@ async def test_stream_call_requires_consistent_terminal(case):
         transport=httpx.MockTransport(send),
         on_delta=deltas.append,
     )
-    if case == "ok":
+    if case in ("ok", "split"):
         assert (await result).output == ToolCall(
             name="lookup", call_id="call_1", arguments=call["arguments"]
         )

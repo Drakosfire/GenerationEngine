@@ -180,15 +180,27 @@ class _StreamChoice:
     def __init__(self, tools):
         self.tools = {t.name for t in tools}
         self.message = False
+        self.reasoning = set()
         self.call = None
         self.arguments = ""
         self.closed_arguments = False
         self.done = False
 
     def observe(self, event):
+        if hasattr(event, "output_index") and (
+            type(event.output_index) is not int or event.output_index < 0
+        ):
+            raise ValueError()
+        if event.type.startswith(("response.output_text.", "response.content_part.")):
+            if self.call:
+                raise ValueError()
+            self.message = True
         if event.type in ("response.output_item.added", "response.output_item.done"):
             part = event.item
             if part.type == "reasoning":
+                if self.call and (part.id == self.call[0] or event.output_index == self.call[1]):
+                    raise ValueError()
+                self.reasoning.add((part.id, event.output_index))
                 return
             if part.type == "message" and not self.call:
                 self.message = True
@@ -201,8 +213,11 @@ class _StreamChoice:
                     self.call
                     or not _metadata(part.id)
                     or part.name not in self.tools
-                    or type(event.output_index) is not int
-                    or event.output_index < 0
+                    or part.status != "in_progress"
+                    or any(
+                        key == part.id or index == event.output_index
+                        for key, index in self.reasoning
+                    )
                 ):
                     raise ValueError()
                 self.call = identity
@@ -240,6 +255,10 @@ class _StreamChoice:
                 if p.type == "function_call"
             ]
             if self.call:
+                if any(
+                    p.type == "reasoning" and p.id == self.call[0] for p in event.response.output
+                ):
+                    raise ValueError()
                 if not self.done or calls != [(*self.call, self.arguments)]:
                     raise ValueError()
             elif calls:
