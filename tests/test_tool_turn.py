@@ -47,7 +47,9 @@ ANSWER = dict(
 )
 
 
-async def run(output, events, *, turn=TURN, approve=True, status="completed"):
+async def run(
+    output, events, *, turn=TURN, approve=True, status="completed", metadata=None, http_status=200
+):
     async def authorize(request):
         events.append(json.loads(request.body))
         return approve
@@ -62,11 +64,10 @@ async def run(output, events, *, turn=TURN, approve=True, status="completed"):
         if output == "cancel":
             raise asyncio.CancelledError()
         return httpx.Response(
-            200,
+            http_status,
             headers={"x-request-id": "req_1"},
             json=dict(
-                model="test-model",
-                id="r_1",
+                **dict({"model": "test-model", "id": "r_1"}, **(metadata or {})),
                 output=output,
                 status=status,
                 usage=dict(input_tokens=12, output_tokens=9, total_tokens=21),
@@ -130,8 +131,9 @@ async def test_invalid_terminal(items):
 
 async def test_denied_incomplete_cancel():
     events = []
-    with pytest.raises(GenerationEngineError):
+    with pytest.raises(GenerationEngineError) as denied:
         await run([CALL], events, approve=False)
+    assert denied.value.observation.failure_code.name == "ATTEMPT_EVIDENCE_PERSISTENCE_FAILED"
     assert events[1:] == ["known_not_sent"]
     with pytest.raises(GenerationEngineError):
         await run([CALL], [], status="incomplete")
@@ -139,3 +141,16 @@ async def test_denied_incomplete_cancel():
     with pytest.raises(asyncio.CancelledError):
         await run("cancel", events)
     assert events[1:] == ["sending", "outcome_unknown"]
+
+
+@pytest.mark.parametrize("metadata", [{"model": []}, {"id": {}}, {"id": " "}, {"model": " "}])
+async def test_bad_metadata(metadata):
+    with pytest.raises(GenerationEngineError) as caught:
+        await run([CALL], [], metadata=metadata)
+    assert caught.value.observation.failure_code.name == "MALFORMED_PROVIDER_RESPONSE"
+
+
+async def test_http_failure():
+    with pytest.raises(GenerationEngineError) as caught:
+        await run([CALL], [], http_status=429)
+    assert caught.value.observation.provider_request_id == "req_1"

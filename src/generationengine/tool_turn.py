@@ -125,6 +125,10 @@ def _unique(pairs):
     return dict(pairs)
 
 
+def _metadata(value):
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def _decode(response, turn):
     if _response_refused(response):
         raise ProviderError.from_code(FailureCode.PROVIDER_REFUSED, "Provider refused the request.")
@@ -132,7 +136,7 @@ def _decode(response, turn):
         raise ProviderError.from_code(FailureCode.PROVIDER_ERROR)
     if response.status != "completed":
         raise ProviderError.from_code(FailureCode.PROVIDER_INCOMPLETE)
-    if not response.id or not response.model:
+    if not _metadata(response.id) or not _metadata(response.model):
         raise ValueError()
     outputs = [x for x in response.output if x.type != "reasoning"]
     if len(outputs) != 1 or outputs[0].status != "completed":
@@ -173,6 +177,7 @@ async def generate_tool_turn(
     start = monotonic()
     response = None
     attempts = 0
+    provider_error = None
 
     def observation(error=None):
         request_id, response_id = _ids_from_response(response)
@@ -187,9 +192,12 @@ async def generate_tool_turn(
             provider="openai",
             requested_model=turn.model,
             resolved_model=turn.model,
-            response_model=getattr(response, "model", None),
-            provider_request_id=request_id,
-            provider_response_id=response_id,
+            response_model=_metadata(getattr(response, "model", None))
+            or _metadata(getattr(provider_error, "response_model", None)),
+            provider_request_id=_metadata(request_id)
+            or _metadata(getattr(provider_error, "provider_request_id", None)),
+            provider_response_id=_metadata(response_id)
+            or _metadata(getattr(provider_error, "provider_response_id", None)),
             provider_attempt_count=attempts,
             retry_count=0,
             latency_ms=int((monotonic() - start) * 1000),
@@ -238,9 +246,17 @@ async def generate_tool_turn(
             try:
                 response = await client.responses.create(**options)
             except Exception as exc:
+                cause = exc
+                seen = set()
+                while cause is not None and id(cause) not in seen:
+                    if isinstance(cause, ProviderError):
+                        raise cause
+                    seen.add(id(cause))
+                    cause = cause.__cause__
                 raise map_openai_compatible_exception(exc) from exc
         return ToolTurnResult(output=_decode(response, turn), observation=observation())
     except ProviderError as exc:
+        provider_error = exc
         failure = exc.failure
     except Exception:
         failure = InferenceFailure.from_code(
