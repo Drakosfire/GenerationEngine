@@ -171,7 +171,8 @@ async def test_closed_answer_schema():
             await run([bad], [], turn=turn)
 
 
-async def test_stream_is_provisional_and_only_without_tools():
+@pytest.mark.parametrize("case", ["ok", "cancelled", "tool", "bad_delta", "truncated"])
+async def test_stream_is_provisional_and_only_without_tools(case):
     async def approve(_):
         return True
 
@@ -184,6 +185,14 @@ async def test_stream_is_provisional_and_only_without_tools():
             dict(type="response.output_text.delta", item_id="m", output_index=0, delta="Here"),
             dict(type="response.completed", response=response),
         ]
+        if case == "cancelled":
+            events.insert(0, dict(type="response.cancelled"))
+        elif case == "tool":
+            events.insert(0, dict(type="response.output_item.added", output_index=0, item=CALL))
+        elif case == "bad_delta":
+            events[1]["delta"] = 12
+        elif case == "truncated":
+            events = [dict(type="response.created", response=dict(response, status="in_progress"))]
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream", "x-request-id": "stream"},
@@ -203,7 +212,24 @@ async def test_stream_is_provisional_and_only_without_tools():
 
     with pytest.raises(GenerationEngineError):
         await stream(TURN)
-    result = await stream(TURN.model_copy(update={"tools": ()}))
+    direct = TURN.model_copy(update={"tools": ()})
+    if case in ("cancelled", "tool", "truncated"):
+        with pytest.raises(GenerationEngineError) as caught:
+            await stream(direct)
+        if case == "truncated":
+            obs = caught.value.observation
+            assert obs.failure_code.name == "STREAM_INCOMPLETE"
+            assert obs.provider_response_id == "r"
+        assert not deltas
+        return
+    result = await stream(direct)
     assert result.output == "Here."
-    assert deltas == ["Here"]
+    assert deltas == ([] if case == "bad_delta" else ["Here"])
     assert result.observation.provider_request_id == "stream"
+
+
+async def test_commentary_then_final():
+    items = [dict(ANSWER, phase="commentary"), dict(ANSWER, phase="final_answer")]
+    assert (await run(items, [])).output == "Here."
+    with pytest.raises(GenerationEngineError):
+        await run(items + [items[-1]], [])

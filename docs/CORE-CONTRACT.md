@@ -786,7 +786,7 @@ output are subsets of their respective token totals, not extra billable totals.
 ## Guarded native tool turn
 
 `generationengine.tool_turn.generate_tool_turn` accepts a `ToolTurn` and
-mandatory `TextDispatchGate`. One non-streaming OpenAI Responses attempt
+mandatory `TextDispatchGate`. One OpenAI Responses attempt
 returns a `ToolTurnResult` containing text or one `ToolCall` plus an
 inference observation. A tool call expresses model intent only. The caller
 authorizes operations, executes them, retains evidence, limits the loop and
@@ -800,3 +800,8 @@ and prevalidated history. Reject ambiguous output, refusals, malformed or
 unoffered calls and reused call IDs. Errors use GenerationEngineError.
 Cancellation propagates. Injected transports belong to this call and close
 with the guarded HTTP client. The guarded text interface still forbids tools.
+
+An empty tool menu permits only a direct reply. Optional AnswerFormat
+validates the terminal JSON against a closed schema. Only a tool-free
+request may opt into provisional final-answer text via on_delta. Guarded
+streaming terminal and identity rules above apply.

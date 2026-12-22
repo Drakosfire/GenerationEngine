@@ -134,21 +134,21 @@ def _decode(response, turn):
     if _response_refused(response):
         raise ProviderError.from_code(FailureCode.PROVIDER_REFUSED, "Provider refused the request.")
     if response.error is not None or response.status == "failed":
-        raise ProviderError.from_code(FailureCode.PROVIDER_ERROR)
+        raise ProviderError.from_code(
+            FailureCode.PROVIDER_ERROR, "Native response did not complete successfully."
+        )
     if response.status != "completed":
-        raise ProviderError.from_code(FailureCode.PROVIDER_INCOMPLETE)
+        raise ProviderError.from_code(
+            FailureCode.PROVIDER_INCOMPLETE, "Native response did not complete successfully."
+        )
     if not _metadata(response.id) or not _metadata(response.model):
         raise ValueError()
     outputs = [x for x in response.output if x.type != "reasoning"]
-    if len(outputs) != 1 or outputs[0].status != "completed":
+    if not outputs or any(x.status != "completed" for x in outputs):
         raise ValueError()
     item = outputs[0]
-    if item.type == "message":
-        if (
-            item.role != "assistant"
-            or not item.content
-            or any(p.type != "output_text" for p in item.content)
-        ):
+    if all(x.type == "message" for x in outputs):
+        if any(not x.content or any(p.type != "output_text" for p in x.content) for x in outputs):
             raise ValueError()
         text = _final_response_text(response)
         if not text.strip():
@@ -159,7 +159,8 @@ def _decode(response, turn):
             Draft202012Validator(turn.answer_format.parameters).validate(parsed)
         return text
     if (
-        item.type != "function_call"
+        len(outputs) != 1
+        or item.type != "function_call"
         or not item.call_id.strip()
         or any(h.call.call_id == item.call_id for h in turn.history)
     ):
@@ -171,18 +172,42 @@ def _decode(response, turn):
     return ToolCall(call_id=item.call_id, name=item.name, arguments=item.arguments)
 
 
-async def _stream_terminal(events, on_delta):
+async def _stream_terminal(events, on_delta, retain):
     # Deltas are provisional. Only the complete response is authoritative.
     item = None
     async for event in events:
+        if getattr(event, "response", None) is not None:
+            retain(event.response)
+        if (
+            event.type in ("response.cancelled", "response.canceled")
+            or "function_call" in event.type
+        ):
+            raise ProviderError.from_code(
+                FailureCode.PROVIDER_ERROR, "Native response did not complete successfully."
+            )
+        if event.type in (
+            "response.output_item.added",
+            "response.output_item.done",
+        ) and event.item.type not in ("reasoning", "message"):
+            raise ProviderError.from_code(
+                FailureCode.MALFORMED_PROVIDER_RESPONSE,
+                "Native response did not complete successfully.",
+            )
         if event.type in ("response.failed", "response.incomplete", "response.completed"):
             if event.response.status != event.type.split(".")[1]:
-                raise ProviderError.from_code(FailureCode.MALFORMED_PROVIDER_RESPONSE)
+                raise ProviderError.from_code(
+                    FailureCode.MALFORMED_PROVIDER_RESPONSE,
+                    "Native response did not complete successfully.",
+                )
             return event.response
         if event.type in ("error", "response.error"):
-            raise ProviderError.from_code(FailureCode.PROVIDER_ERROR)
+            raise ProviderError.from_code(
+                FailureCode.PROVIDER_ERROR, "Native response did not complete successfully."
+            )
         if event.type.startswith("response.refusal."):
-            raise ProviderError.from_code(FailureCode.PROVIDER_REFUSED)
+            raise ProviderError.from_code(
+                FailureCode.PROVIDER_REFUSED, "Native response did not complete successfully."
+            )
         if event.type == "response.output_item.added":
             part = event.item
             if (
@@ -190,6 +215,11 @@ async def _stream_terminal(events, on_delta):
                 and part.role == "assistant"
                 and getattr(part, "phase", None) == "final_answer"
             ):
+                if not _metadata(part.id) or type(event.output_index) is not int:
+                    raise ProviderError.from_code(
+                        FailureCode.MALFORMED_PROVIDER_RESPONSE,
+                        "Native response did not complete successfully.",
+                    )
                 item = (part.id, event.output_index)
         if event.type == "response.output_item.done" and item == (
             event.item.id,
@@ -201,10 +231,13 @@ async def _stream_terminal(events, on_delta):
             event.output_index,
         ):
             try:
-                on_delta(event.delta)
+                if isinstance(event.delta, str):
+                    on_delta(event.delta)
             except Exception:
                 item = None
-    raise ProviderError.from_code(FailureCode.PROVIDER_INCOMPLETE)
+    raise ProviderError.from_code(
+        FailureCode.STREAM_INCOMPLETE, "Native response did not complete successfully."
+    )
 
 
 async def generate_tool_turn(
@@ -221,6 +254,15 @@ async def generate_tool_turn(
     attempts = 0
     provider_error = None
     stream_id = None
+
+    def retain(snapshot):
+        nonlocal response
+        if response is not None and (snapshot.id, snapshot.model) != (response.id, response.model):
+            raise ProviderError.from_code(
+                FailureCode.MALFORMED_PROVIDER_RESPONSE,
+                "Native response did not complete successfully.",
+            )
+        response = snapshot
 
     def observation(error=None):
         request_id, response_id = _ids_from_response(response)
@@ -309,7 +351,7 @@ async def generate_tool_turn(
                 else:
                     stream_id = _metadata(raw.response.headers.get("x-request-id"))
                     async with raw as events:
-                        response = await _stream_terminal(events, on_delta)
+                        response = await _stream_terminal(events, on_delta, retain)
             except Exception as exc:
                 cause = exc
                 seen = set()
