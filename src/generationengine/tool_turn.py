@@ -34,9 +34,8 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
-class ToolDefinition(_Strict):
+class AnswerFormat(_Strict):
     name: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
-    description: str = Field(min_length=1)
     parameters: dict[str, JsonValue]
 
     @model_validator(mode="after")
@@ -67,6 +66,10 @@ class ToolDefinition(_Strict):
         return self
 
 
+class ToolDefinition(AnswerFormat):
+    description: str = Field(min_length=1)
+
+
 class ToolCall(_Strict):
     call_id: str = Field(min_length=1)
     name: str = Field(min_length=1)
@@ -87,7 +90,9 @@ class ToolTurn(_Strict):
     model: str = Field(min_length=1)
     instructions: str = Field(min_length=1)
     messages: tuple[Message, ...] = Field(min_length=1)
-    tools: tuple[ToolDefinition, ...] = Field(min_length=1)
+    tools: tuple[ToolDefinition, ...] = ()
+    answer_format: AnswerFormat | None = None
+    service_tier: Literal["fast", "auto", "default", "priority"] | None = None
     history: tuple[ToolExchange, ...] = ()
     max_output_tokens: int = Field(gt=0)
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high"] = "low"
@@ -112,11 +117,7 @@ class _Wire(GuardedOpenAITransport):
         self.expected = expected
 
     def _accept_tools(self, payload):
-        return (
-            payload == self.expected
-            and payload["stream"] is False
-            and payload["parallel_tool_calls"] is False
-        )
+        return payload == self.expected and payload["parallel_tool_calls"] is False
 
 
 def _unique(pairs):
@@ -152,6 +153,10 @@ def _decode(response, turn):
         text = _final_response_text(response)
         if not text.strip():
             raise ValueError()
+        if turn.answer_format:
+            parsed = json.loads(text, object_pairs_hook=_unique)
+            json.dumps(parsed, allow_nan=False)
+            Draft202012Validator(turn.answer_format.parameters).validate(parsed)
         return text
     if (
         item.type != "function_call"
@@ -166,18 +171,56 @@ def _decode(response, turn):
     return ToolCall(call_id=item.call_id, name=item.name, arguments=item.arguments)
 
 
+async def _stream_terminal(events, on_delta):
+    # Deltas are provisional. Only the complete response is authoritative.
+    item = None
+    async for event in events:
+        if event.type in ("response.failed", "response.incomplete", "response.completed"):
+            if event.response.status != event.type.split(".")[1]:
+                raise ProviderError.from_code(FailureCode.MALFORMED_PROVIDER_RESPONSE)
+            return event.response
+        if event.type in ("error", "response.error"):
+            raise ProviderError.from_code(FailureCode.PROVIDER_ERROR)
+        if event.type.startswith("response.refusal."):
+            raise ProviderError.from_code(FailureCode.PROVIDER_REFUSED)
+        if event.type == "response.output_item.added":
+            part = event.item
+            if (
+                part.type == "message"
+                and part.role == "assistant"
+                and getattr(part, "phase", None) == "final_answer"
+            ):
+                item = (part.id, event.output_index)
+        if event.type == "response.output_item.done" and item == (
+            event.item.id,
+            event.output_index,
+        ):
+            item = None
+        if event.type == "response.output_text.delta" and item == (
+            event.item_id,
+            event.output_index,
+        ):
+            try:
+                on_delta(event.delta)
+            except Exception:
+                item = None
+    raise ProviderError.from_code(FailureCode.PROVIDER_INCOMPLETE)
+
+
 async def generate_tool_turn(
     turn: ToolTurn,
     *,
     gate: TextDispatchGate,
+    on_delta=None,
     api_key: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> ToolTurnResult:
-    """One non-streaming Responses dispatch, with no retries or tool execution."""
+    """One guarded Responses dispatch, with no retries or tool execution."""
     start = monotonic()
     response = None
     attempts = 0
     provider_error = None
+    stream_id = None
 
     def observation(error=None):
         request_id, response_id = _ids_from_response(response)
@@ -195,6 +238,7 @@ async def generate_tool_turn(
             response_model=_metadata(getattr(response, "model", None))
             or _metadata(getattr(provider_error, "response_model", None)),
             provider_request_id=_metadata(request_id)
+            or stream_id
             or _metadata(getattr(provider_error, "provider_request_id", None)),
             provider_response_id=_metadata(response_id)
             or _metadata(getattr(provider_error, "provider_response_id", None)),
@@ -231,10 +275,25 @@ async def generate_tool_turn(
             max_output_tokens=turn.max_output_tokens,
             reasoning=dict(effort=turn.reasoning_effort),
             tools=[dict(type="function", strict=True, **t.model_dump()) for t in turn.tools],
-            stream=False,
+            stream=on_delta is not None,
             parallel_tool_calls=False,
             store=False,
         )
+        if on_delta is not None and turn.tools:
+            raise ProviderError.from_code(
+                FailureCode.INVALID_REQUEST, "Cannot preview a tool turn."
+            )
+        if turn.service_tier:
+            options["service_tier"] = turn.service_tier
+        if turn.answer_format:
+            options["text"] = {
+                "format": dict(
+                    type="json_schema",
+                    name=turn.answer_format.name,
+                    strict=True,
+                    schema=turn.answer_format.parameters,
+                )
+            }
         wire = _Wire(gate, transport or httpx.AsyncHTTPTransport(retries=0), options)
         async with httpx.AsyncClient(
             transport=wire, follow_redirects=False, trust_env=False
@@ -244,7 +303,13 @@ async def generate_tool_turn(
             )
             attempts = 1
             try:
-                response = await client.responses.create(**options)
+                raw = await client.responses.create(**options)
+                if on_delta is None:
+                    response = raw
+                else:
+                    stream_id = _metadata(raw.response.headers.get("x-request-id"))
+                    async with raw as events:
+                        response = await _stream_terminal(events, on_delta)
             except Exception as exc:
                 cause = exc
                 seen = set()

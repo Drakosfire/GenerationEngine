@@ -132,3 +132,9 @@ OPENROUTER_API_KEY=your_openrouter_key
 FAL_KEY=your_fal_key
 TYPESAFE_JEV_API_KEY=your_gateway_key
 ```
+
+For a direct structured reply, set ToolTurn.answer_format to an AnswerFormat
+with a closed object schema and leave tools empty. An optional synchronous
+on_delta callback can receive provisional final-answer text on this path.
+Use only the validated terminal result for persistence. A turn with tools
+can supply the same answer format but cannot stream previews.

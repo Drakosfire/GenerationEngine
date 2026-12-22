@@ -154,3 +154,56 @@ async def test_http_failure():
     with pytest.raises(GenerationEngineError) as caught:
         await run([CALL], [], http_status=429)
     assert caught.value.observation.provider_request_id == "req_1"
+
+
+async def test_closed_answer_schema():
+    from generationengine.tool_turn import AnswerFormat
+
+    fmt = AnswerFormat(name="answer", parameters=READ.parameters)
+    turn = TURN.model_copy(update=dict(tools=(), answer_format=fmt, service_tier="fast"))
+    events = []
+    answer = dict(ANSWER, content=[dict(type="output_text", text=CALL["arguments"])])
+    assert (await run([answer], events, turn=turn)).output == CALL["arguments"]
+    assert events[0]["text"]["format"]["schema"] == READ.parameters
+    assert events[0]["tools"] == []
+    for bad in [CALL, ANSWER]:
+        with pytest.raises(GenerationEngineError):
+            await run([bad], [], turn=turn)
+
+
+async def test_stream_is_provisional_and_only_without_tools():
+    async def approve(_):
+        return True
+
+    def send(request):
+        assert json.loads(request.content)["stream"]
+        item = dict(ANSWER, id="m", phase="final_answer")
+        response = dict(id="r", model="test-model", output=[item], status="completed")
+        events = [
+            dict(type="response.output_item.added", item=item, output_index=0),
+            dict(type="response.output_text.delta", item_id="m", output_index=0, delta="Here"),
+            dict(type="response.completed", response=response),
+        ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", "x-request-id": "stream"},
+            text="".join("data: " + json.dumps(e) + "\n\n" for e in events),
+        )
+
+    deltas = []
+
+    async def stream(turn):
+        return await generate_tool_turn(
+            turn,
+            gate=TextDispatchGate(approve, approve),
+            api_key="test",
+            transport=httpx.MockTransport(send),
+            on_delta=deltas.append,
+        )
+
+    with pytest.raises(GenerationEngineError):
+        await stream(TURN)
+    result = await stream(TURN.model_copy(update={"tools": ()}))
+    assert result.output == "Here."
+    assert deltas == ["Here"]
+    assert result.observation.provider_request_id == "stream"
