@@ -8,12 +8,15 @@ sdk = pytest.importorskip("fal_client")
 
 
 @pytest.mark.parametrize("fail", [False, True])
-async def test_observe_queue(monkeypatch, fail):
+@pytest.mark.parametrize("resubmit", [False, True])
+async def test_observe_queue(monkeypatch, fail, resubmit):
     events, requests = [], []
     output = b'{"images": [ {"url":"https://example.org/image"} ]}'
 
     async def fake(self, req):
         requests.append(req)
+        if resubmit and len(requests) == 1:
+            return httpx.Response(429, json={"detail": "private rejection"})
         if req.method == "POST":
             return httpx.Response(
                 200,
@@ -38,6 +41,17 @@ async def test_observe_queue(monkeypatch, fail):
                 await task
         else:
             await task
+    if resubmit:
+        assert [e.phase for e in events[:4]] == [
+            "prepared",
+            "sending",
+            "headers",
+            "outcome_unknown",
+        ]
+        assert events[2].status == 429
+        assert events[0].attempt_id != events[4].attempt_id
+        assert all(b"private rejection" not in e.body for e in events)
+        events = events[4:]
     assert events[0].body == requests[0].content
     assert len({e.attempt_id for e in events}) == 1
     assert b"secret" not in b"".join(e.body for e in events)

@@ -1,5 +1,6 @@
 """Observe actual SDK submissions and the terminal result, excluding queue URLs."""
 
+import inspect
 import logging
 from uuid import uuid4
 
@@ -15,7 +16,9 @@ async def subscribe(sdk, key, endpoint, arguments):
     # Never install hooks on the process-wide client. The SDK caches its
     # authenticated HTTP client on the individual instance.
     client = sdk.AsyncClient(key=key)
-    http = await client._client
+    http = client._client
+    if inspect.isawaitable(http):
+        http = await http
     current = None
     last = None
 
