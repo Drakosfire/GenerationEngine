@@ -50,13 +50,16 @@ def observe_dispatch(sink: Sink) -> Iterator[None]:
         _sink.reset(token)
 
 
-class _Capture:
-    def __init__(self, request: PreparedTextDispatch | PreparedDecisionDispatch):
+def observing_dispatch() -> bool:
+    return _sink.get() is not None
+
+
+class _BodyCapture:
+    def __init__(self, attempt_id, provider, mode, model, body):
         self.sink = _sink.get()
         self.start = monotonic()
-        mode = "decision" if isinstance(request, PreparedDecisionDispatch) else request.api_mode
-        self.identity = request.attempt_id, request.provider, mode, request.model
-        self.emit("prepared", request.body)
+        self.identity = attempt_id, provider, mode, model
+        self.emit("prepared", body)
 
     def emit(self, phase: Phase, body=b"", *, status=None, encoding="identity"):
         if self.sink is None:
@@ -115,3 +118,9 @@ class _Capture:
                     await stream.aclose()
 
         response.stream = Tee()
+
+
+class _Capture(_BodyCapture):
+    def __init__(self, request: PreparedTextDispatch | PreparedDecisionDispatch):
+        mode = "decision" if isinstance(request, PreparedDecisionDispatch) else request.api_mode
+        super().__init__(request.attempt_id, request.provider, mode, request.model, request.body)

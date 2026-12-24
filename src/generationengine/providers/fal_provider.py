@@ -437,19 +437,10 @@ class FalProvider:
                 logger.info(f"🖼️ [FalProvider] Mask provided: {mask_size_kb:.1f}KB")
             logger.info(f"🖼️ [FalProvider] Using {model} EDIT endpoint with image_urls array")
 
-        # Log negative prompt if present
-        if negative_prompt:
-            logger.info(
-                f"🚫 [FalProvider] Negative prompt: {negative_prompt[:100]}{'...' if len(negative_prompt) > 100 else ''}"
-            )
-
         try:
-            # Use subscribe_async for non-blocking async operation
-            # IMPORTANT: fal_client.subscribe() is BLOCKING and will freeze the event loop!
-            fal_result = await fal_client.subscribe_async(
-                endpoint,
-                arguments=arguments,
-            )
+            from .fal_observation import subscribe
+
+            fal_result = await subscribe(fal_client, self.api_key, endpoint, arguments)
 
             if not fal_result or "images" not in fal_result:
                 raise ValueError("Fal.ai returned empty result")
