@@ -1,5 +1,6 @@
 """Opt-in private body observation for guarded provider requests."""
 
+import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -66,7 +67,7 @@ class _Capture:
                     *self.identity, phase, monotonic() - self.start, bytes(body), status, encoding
                 )
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             # Never turn an observation failure into a transport retry. A
             # missing terminal event must be treated as incomplete by the owner.
             self.sink = None
@@ -108,7 +109,9 @@ class _Capture:
                     emit("complete")
 
             async def aclose(self):
-                emit("interrupted")
-                await stream.aclose()
+                try:
+                    emit("interrupted")
+                finally:
+                    await stream.aclose()
 
         response.stream = Tee()

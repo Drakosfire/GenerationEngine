@@ -25,7 +25,18 @@ from generationengine.text_dispatch import TextDispatchGate
     ],
 )
 @pytest.mark.parametrize(
-    "case", ["stream", "buffered", "rejected", "cancel", "early", "failed", "sink"]
+    "case",
+    [
+        "stream",
+        "buffered",
+        "rejected",
+        "cancel",
+        "early",
+        "failed",
+        "sink",
+        "cancel_send",
+        "cancel_close",
+    ],
 )
 async def test_dispatch_observation(sdk, gate, transport, url, case):
     seen, sent, allowed, closed = [], [], [], []
@@ -61,6 +72,8 @@ async def test_dispatch_observation(sdk, gate, transport, url, case):
 
     def record(event):
         seen.append(event)
+        if (case, event.phase) in {("cancel_send", "sending"), ("cancel_close", "interrupted")}:
+            raise asyncio.CancelledError()
         if case == "sink":
             raise OSError("unavailable")
 
@@ -78,7 +91,7 @@ async def test_dispatch_observation(sdk, gate, transport, url, case):
         if case == "failed":
             with pytest.raises(sdk.ReadError):
                 await response.aread()
-        elif case == "early":
+        elif case in ("early", "cancel_close"):
             assert await anext(response.aiter_raw()) == parts[0]
         else:
             assert await response.aread() == (b"private" if case == "buffered" else b"".join(parts))
@@ -90,6 +103,8 @@ async def test_dispatch_observation(sdk, gate, transport, url, case):
     phases = [e.phase for e in seen]
     if case == "sink":
         assert phases == ["prepared"]
+    elif case == "cancel_send":
+        assert phases == ["prepared", "sending"]
     elif case == "cancel":
         assert phases == ["prepared", "sending", "outcome_unknown"]
     elif case == "rejected":
@@ -98,6 +113,11 @@ async def test_dispatch_observation(sdk, gate, transport, url, case):
         assert phases[:3] == ["prepared", "sending", "headers"]
         assert seen[2].status == (429 if case == "buffered" else 200)
         assert [e.body for e in seen[3:-1]] == (
-            {"buffered": [b"private"], "early": parts[:1], "failed": parts[:1]}.get(case, parts)
+            {
+                "buffered": [b"private"],
+                "early": parts[:1],
+                "cancel_close": parts[:1],
+                "failed": parts[:1],
+            }.get(case, parts)
         )
         assert phases[-1] == ("complete" if case in ("stream", "buffered") else "interrupted")
