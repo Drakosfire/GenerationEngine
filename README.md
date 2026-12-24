@@ -138,3 +138,14 @@ with a closed object schema and leave tools empty. An optional synchronous
 on_delta callback can receive provisional final-answer text on this path.
 Use only the validated terminal result for persistence. A turn with tools
 can supply the same answer format but cannot stream previews.
+
+### Queued image evidence
+
+Inside `observe_dispatch`, Fal uses a dedicated SDK client. Each SDK queue
+submission has a separate attempt ID, the actual serialized POST body and
+the model endpoint. A completed attempt records the final JSON result from
+the SDK's GET. Queue polling and media downloads are not model calls.
+Transport failover inside a single HTTP request is not counted separately.
+A lost queue result remains uncertain. No authorization headers or queue
+receipts are delivered. Keep bodies private, including input images and
+result URLs. Redact access-bearing URLs before any user-facing export.
