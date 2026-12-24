@@ -16,6 +16,7 @@ from generationengine.decision_dispatch import (
     DecisionDispatchGate,
     PreparedDecisionDispatch,
 )
+from generationengine.dispatch_observation import _Capture
 from generationengine.failures import FailureCode
 from generationengine.providers.errors import ProviderError
 
@@ -79,6 +80,7 @@ class GuardedTypeSafeTransport(httpx2.AsyncBaseTransport):
             hashlib.sha256(body).hexdigest(),
             len(body),
         )
+        capture = _Capture(prepared)
         original_headers = tuple(request.headers.multi_items())
         original_stream = request.stream
         try:
@@ -118,14 +120,18 @@ class GuardedTypeSafeTransport(httpx2.AsyncBaseTransport):
             ):
                 raise _gate_error()
         except BaseException:
+            capture.emit("known_not_sent")
             await self._record(prepared, "known_not_sent")
             raise
         try:
+            capture.emit("sending")
             response = await self.transport.handle_async_request(wire_request)
         except BaseException:
+            capture.emit("outcome_unknown")
             await self._record(prepared, "outcome_unknown")
             raise
         try:
+            capture.response(response, httpx2.AsyncByteStream)
             await self._record(prepared, "response_received", response.status_code)
         except BaseException:
             await response.aclose()

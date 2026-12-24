@@ -808,3 +808,22 @@ argument and completed response evidence before ordinary schema validation. Guar
 streaming terminal and identity rules above apply.
 
 Direct answers may explicitly set max_output_tokens to None to omit the provider parameter. A tool offer requires a positive limit.
+
+### Private guarded dispatch observation
+
+Use `generationengine.dispatch_observation.observe_dispatch(callback)` around
+guarded OpenAI Responses (including native tools) and TypeSafe calls. This
+optional synchronous context-local callback is separate from authorization
+and public telemetry. The owner must isolate concurrent tasks and propagate
+the context to any worker threads. Callbacks receive private immutable
+DispatchObservation events with attempt identity and elapsed seconds.
+Prepared holds the serialized request body. Sending indicates a transport
+attempt. Known not sent and outcome unknown preserve the gate distinction.
+Headers supplies status and content coding only. Concatenate chunk bytes
+in order before decoding. Buffered SDK responses are already decoded.
+Complete means EOF, even for an HTTP failure. Interrupted means partial
+consumption. Missing or unfinished observations must be reported as gaps.
+The observer does not drain streams, grant permission or initiate retries.
+Callback exceptions disable that attempt's observation. Keep payloads private,
+including provider error bodies that may echo credentials. Never log these
+events or export them without access and secret checks.
