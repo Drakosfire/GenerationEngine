@@ -110,6 +110,14 @@ async def test_bound_continuation():
     "items",
     [
         [CALL, ANSWER],
+        [ANSWER, CALL],
+        [dict(ANSWER, phase="final_answer"), CALL],
+        [dict(ANSWER, phase="commentary", status="incomplete"), CALL],
+        [dict(ANSWER, phase="commentary", content=[]), CALL],
+        [dict(ANSWER, phase="commentary", content=[dict(type="refusal", refusal="no")]), CALL],
+        [dict(ANSWER, phase="commentary"), CALL, CALL],
+        [dict(ANSWER, phase="commentary"), dict(CALL, name="write")],
+        [CALL, dict(ANSWER, phase="commentary")],
         [CALL, CALL],
         [],
         [dict(CALL, name="write")],
@@ -368,3 +376,19 @@ async def test_stream_call_requires_consistent_terminal(case):
         with pytest.raises(GenerationEngineError):
             await result
     assert not deltas
+
+
+async def test_commentary_before_native_call_is_neither_answer_nor_arguments():
+    from generationengine.tool_turn import AnswerFormat
+
+    fmt = AnswerFormat(name="answer", parameters=READ.parameters)
+    turn = TURN.model_copy(update=dict(answer_format=fmt))
+    events = []
+    result = await run(
+        [dict(ANSWER, phase="commentary"), dict(type="reasoning", summary=[]), CALL],
+        events,
+        turn=turn,
+    )
+    assert result.output == ToolCall(call_id="call_1", name="lookup", arguments=CALL["arguments"])
+    assert events[1:] == ["sending", "response_received"]
+    assert result.observation.retry_count == 0

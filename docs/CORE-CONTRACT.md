@@ -801,6 +801,10 @@ unoffered calls and reused call IDs. Errors use GenerationEngineError.
 Cancellation propagates. Injected transports belong to this call and close
 with the guarded HTTP client. The guarded text interface still forbids tools.
 
+For nonstreaming calls, completed assistant text explicitly marked commentary
+may precede one terminal function call. Only the call supplies arguments.
+Final or unphased messages alongside a call remain ambiguous and fail.
+
 An empty tool menu permits only a direct reply. Optional AnswerFormat
 validates the terminal JSON against a closed schema. A request with or without tools may preview provisional final-answer text via on_delta.
 Function calls never reach that callback. A streamed call requires matching item,
