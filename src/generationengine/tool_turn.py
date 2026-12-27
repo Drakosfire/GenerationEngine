@@ -132,7 +132,7 @@ def _metadata(value):
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _decode(response, turn):
+def _decode(response, turn, *, streamed=False):
     if _response_refused(response):
         raise ProviderError.from_code(FailureCode.PROVIDER_REFUSED, "Provider refused the request.")
     if response.error is not None or response.status == "failed":
@@ -148,6 +148,18 @@ def _decode(response, turn):
     outputs = [x for x in response.output if x.type != "reasoning"]
     if not outputs or any(x.status != "completed" for x in outputs):
         raise ValueError()
+    if not streamed and len(outputs) > 1 and outputs[-1].type == "function_call":
+        # Explicit commentary is provisional. Never interpret it as arguments.
+        for note in outputs[:-1]:
+            if (
+                note.type != "message"
+                or note.role != "assistant"
+                or getattr(note, "phase", None) != "commentary"
+                or not note.content
+                or any(p.type != "output_text" or not _metadata(p.text) for p in note.content)
+            ):
+                raise ValueError()
+        outputs = outputs[-1:]
     item = outputs[0]
     if all(x.type == "message" for x in outputs):
         if any(not x.content or any(p.type != "output_text" for p in x.content) for x in outputs):
@@ -447,7 +459,9 @@ async def generate_tool_turn(
                     seen.add(id(cause))
                     cause = cause.__cause__
                 raise map_openai_compatible_exception(exc) from exc
-        return ToolTurnResult(output=_decode(response, turn), observation=observation())
+        return ToolTurnResult(
+            output=_decode(response, turn, streamed=on_delta is not None), observation=observation()
+        )
     except ProviderError as exc:
         provider_error = exc
         failure = exc.failure
