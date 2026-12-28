@@ -156,7 +156,7 @@ def _decode(response, turn, *, streamed=False):
                 or note.role != "assistant"
                 or getattr(note, "phase", None) != "commentary"
                 or not note.content
-                or any(p.type != "output_text" or not _metadata(p.text) for p in note.content)
+                or any(p.type != "output_text" or not isinstance(p.text, str) for p in note.content)
             ):
                 raise ValueError()
         outputs = outputs[-1:]

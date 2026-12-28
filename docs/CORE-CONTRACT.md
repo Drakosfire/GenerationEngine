@@ -802,7 +802,8 @@ Cancellation propagates. Injected transports belong to this call and close
 with the guarded HTTP client. The guarded text interface still forbids tools.
 
 For nonstreaming calls, completed assistant text explicitly marked commentary
-may precede one terminal function call. Only the call supplies arguments.
+may precede one terminal function call. A commentary text string may be empty.
+Only the call supplies arguments.
 Final or unphased messages alongside a call remain ambiguous and fail.
 
 An empty tool menu permits only a direct reply. Optional AnswerFormat
