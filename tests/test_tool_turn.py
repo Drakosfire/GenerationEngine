@@ -114,6 +114,11 @@ async def test_bound_continuation():
         [dict(ANSWER, phase="final_answer"), CALL],
         [dict(ANSWER, phase="commentary", status="incomplete"), CALL],
         [dict(ANSWER, phase="commentary", content=[]), CALL],
+        [dict(ANSWER, phase="commentary", content=[dict(type="output_text", text=None)]), CALL],
+        [
+            dict(ANSWER, phase="commentary", content=[dict(type="output_text", text="")]),
+            dict(CALL, arguments="{}"),
+        ],
         [dict(ANSWER, phase="commentary", content=[dict(type="refusal", refusal="no")]), CALL],
         [dict(ANSWER, phase="commentary"), CALL, CALL],
         [dict(ANSWER, phase="commentary"), dict(CALL, name="write")],
@@ -378,14 +383,23 @@ async def test_stream_call_requires_consistent_terminal(case):
     assert not deltas
 
 
-async def test_commentary_before_native_call_is_neither_answer_nor_arguments():
+@pytest.mark.parametrize("text", ["Here.", "", "   "])
+async def test_commentary_before_native_call_is_neither_answer_nor_arguments(text):
     from generationengine.tool_turn import AnswerFormat
 
     fmt = AnswerFormat(name="answer", parameters=READ.parameters)
     turn = TURN.model_copy(update=dict(answer_format=fmt))
     events = []
     result = await run(
-        [dict(ANSWER, phase="commentary"), dict(type="reasoning", summary=[]), CALL],
+        [
+            dict(
+                ANSWER,
+                phase="commentary",
+                content=[dict(type="output_text", text=text, annotations=[])],
+            ),
+            dict(type="reasoning", summary=[]),
+            CALL,
+        ],
         events,
         turn=turn,
     )
