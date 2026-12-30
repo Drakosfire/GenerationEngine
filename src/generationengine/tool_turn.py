@@ -254,7 +254,9 @@ class _StreamChoice:
                 self.arguments += event.delta
             elif (
                 event.type != "response.function_call_arguments.done"
-                or event.name != self.call[3]
+                # Some streams omit the redundant name here. The opening item,
+                # completed item and terminal response must still agree.
+                or ("name" in event.model_fields_set and event.name != self.call[3])
                 or event.arguments != self.arguments
             ):
                 raise ValueError()

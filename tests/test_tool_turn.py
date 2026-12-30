@@ -275,6 +275,10 @@ async def test_unset_provider_limit_only_for_direct_answer():
         "index",
         "wrong_name",
         "missing_name",
+        "null_name",
+        "missing_name_swapped_item",
+        "missing_name_swapped_terminal",
+        "missing_name_altered_arguments",
         "mixed",
         "partial",
         "denied",
@@ -330,8 +334,16 @@ async def test_stream_call_requires_consistent_terminal(case):
         terminal["output"].insert(0, reasoning)
     if case == "wrong_name":
         parts[2]["name"] = "other"
-    if case == "missing_name":
+    if case == "null_name":
+        parts[2]["name"] = None
+    if case.startswith("missing_name"):
         del parts[2]["name"]
+    if case == "missing_name_swapped_item":
+        parts[3]["item"] = dict(call, name="other")
+    if case == "missing_name_swapped_terminal":
+        terminal["output"] = [dict(call, name="other")]
+    if case == "missing_name_altered_arguments":
+        parts[2]["arguments"] = "{}"
     if case == "missing_done":
         parts.pop(2)
     if case == "alter":
@@ -373,7 +385,7 @@ async def test_stream_call_requires_consistent_terminal(case):
         transport=httpx.MockTransport(send),
         on_delta=deltas.append,
     )
-    if case in ("ok", "split"):
+    if case in ("ok", "split", "missing_name"):
         assert (await result).output == ToolCall(
             name="lookup", call_id="call_1", arguments=call["arguments"]
         )
