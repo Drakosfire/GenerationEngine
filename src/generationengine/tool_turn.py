@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+from hashlib import sha256
+from threading import local
 from time import monotonic
 from typing import Literal
 
@@ -34,6 +36,23 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
+_last_schema = local()
+
+
+def _check_schema(parameters):
+    # Construction, nesting and dispatch each validate the same inline schema.
+    # Keep only the last successful fingerprint per thread, never caller data.
+    try:
+        snapshot = json.dumps(parameters, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError):
+        Draft202012Validator.check_schema(parameters)
+        return
+    fingerprint = sha256(snapshot).digest()
+    if getattr(_last_schema, "fingerprint", None) != fingerprint:
+        Draft202012Validator.check_schema(json.loads(snapshot))
+        _last_schema.fingerprint = fingerprint
+
+
 class AnswerFormat(_Strict):
     name: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     parameters: dict[str, JsonValue]
@@ -60,7 +79,7 @@ class AnswerFormat(_Strict):
         if not isinstance(self.parameters.get("properties"), dict):
             raise ValueError("Expected properties")
         try:
-            Draft202012Validator.check_schema(self.parameters)
+            _check_schema(self.parameters)
         except Exception as exc:
             raise ValueError("Invalid parameter schema") from exc
         return self

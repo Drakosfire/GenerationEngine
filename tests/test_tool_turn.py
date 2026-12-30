@@ -406,3 +406,54 @@ async def test_commentary_before_native_call_is_neither_answer_nor_arguments(tex
     assert result.output == ToolCall(call_id="call_1", name="lookup", arguments=CALL["arguments"])
     assert events[1:] == ["sending", "response_received"]
     assert result.observation.retry_count == 0
+
+
+async def test_schema_reuse_rechecks_changed_answer_before_dispatch(monkeypatch):
+    from generationengine import tool_turn
+
+    checks = []
+    validate = tool_turn.Draft202012Validator.check_schema
+
+    def count(schema):
+        checks.append(schema)
+        validate(schema)
+
+    monkeypatch.setattr(tool_turn.Draft202012Validator, "check_schema", staticmethod(count))
+    parameters = dict(READ.parameters, title="Schema reuse test")
+    fmt = tool_turn.AnswerFormat(name="answer", parameters=parameters)
+    turn = ToolTurn(**{**TURN.model_dump(), "tools": (), "answer_format": fmt})
+    answer = dict(ANSWER, content=[dict(type="output_text", text=CALL["arguments"])])
+    events = []
+    await run([answer], events, turn=turn)
+    assert checks == [parameters]
+    assert events[0]["text"]["format"]["schema"] == parameters
+
+    field = fmt.parameters["properties"]["key"]
+    field["minLength"] = -1
+    for _ in range(2):
+        events = []
+        with pytest.raises(GenerationEngineError):
+            await run([answer], events, turn=turn)
+        assert events == []
+    assert len(checks) == 3
+
+    field["minLength"] = 1
+    await run([answer], events, turn=turn)
+    assert len(checks) == 4
+    assert events[0]["text"]["format"]["schema"]["properties"]["key"]["minLength"] == 1
+
+
+async def test_warm_tool_schema_still_checks_inline_constraints_and_dispatch_gate():
+    tool = READ.model_copy(deep=True)
+    turn = ToolTurn(**{**TURN.model_dump(), "tools": (tool,)})
+    events = []
+    with pytest.raises(GenerationEngineError):
+        await run([CALL], events, turn=turn, approve=False)
+    assert events[1:] == ["known_not_sent"]
+    assert events[0]["tools"][0]["parameters"] == READ.parameters
+
+    tool.parameters["properties"]["key"]["$ref"] = "#"
+    events = []
+    with pytest.raises(GenerationEngineError):
+        await run([CALL], events, turn=turn)
+    assert events == []
